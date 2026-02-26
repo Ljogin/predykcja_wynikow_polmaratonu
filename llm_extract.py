@@ -1,5 +1,6 @@
 import os
 import re
+import json
 from typing import Any, Dict, Tuple, Optional
 
 from pydantic import BaseModel, Field, ValidationError
@@ -7,27 +8,20 @@ from pydantic import BaseModel, Field, ValidationError
 from ml_utils import time_str_to_seconds
 
 # Langfuse drop-in replacement for OpenAI Python SDK
-# See: https://langfuse.com/integrations/model-providers/openai-py citeturn1search1
 try:
-    from langfuse.openai import OpenAI  # type: ignore
+    from langfuse.openai import OpenAI  # auto-logging to Langfuse
 except Exception:
-    OpenAI = None  # fallback
+    OpenAI = None  # fallback if not installed
 
 
 class RunnerInput(BaseModel):
     name: str = Field(..., description="Imię/nick użytkownika")
-    sex: str = Field(..., description="M albo F")
+    sex: str = Field(..., description="M albo F (lub K)")
     age: int = Field(..., ge=10, le=90)
     time_5k: str = Field(..., description="czas na 5 km w formacie HH:MM:SS (np. 00:25:30)")
 
 
 def _regex_fallback(text: str) -> Tuple[Optional[Dict[str, Any]], list[str]]:
-    """
-    Very simple fallback parser when OpenAI key isn't available.
-    Accepts patterns like:
-      - "mam na imię Ola, K, 34 lata, 5km 00:28:10"
-      - "name: Tomek, sex M, age 41, 5k 24:30" (MM:SS also supported)
-    """
     missing = []
     name = None
     sex = None
@@ -63,10 +57,14 @@ def _regex_fallback(text: str) -> Tuple[Optional[Dict[str, Any]], list[str]]:
             mm, ss = m.group(1).split(":")
             t = f"00:{int(mm):02d}:{int(ss):02d}"
 
-    if not name: missing.append("imie")
-    if not sex: missing.append("plec (M/K)")
-    if age is None: missing.append("wiek")
-    if not t: missing.append("czas 5 km (HH:MM:SS albo MM:SS)")
+    if not name:
+        missing.append("imie")
+    if not sex:
+        missing.append("plec (M/K)")
+    if age is None:
+        missing.append("wiek")
+    if not t:
+        missing.append("czas 5 km (HH:MM:SS albo MM:SS)")
 
     if missing:
         return None, missing
@@ -84,11 +82,10 @@ def extract_runner_input(text: str) -> Tuple[Optional[Dict[str, Any]], list[str]
         data, missing = _regex_fallback(text)
         return data, missing, None
 
-    client = OpenAI()
+    client = OpenAI()  # Langfuse-wrapped OpenAI client (auto logs)
 
     schema = RunnerInput.model_json_schema()
-    # OpenAI Structured Outputs guide: https://developers.openai.com/api/docs/guides/structured-outputs citeturn2view0
-    # We'll ask for strict JSON schema adherence.
+
     prompt = (
         "Wyciągnij z tekstu dane biegacza do predykcji czasu półmaratonu.\n"
         "Zwróć WYŁĄCZNIE obiekt JSON zgodny z podanym schematem.\n\n"
@@ -108,30 +105,28 @@ def extract_runner_input(text: str) -> Tuple[Optional[Dict[str, Any]], list[str]
                 }
             },
         )
+
         raw = getattr(resp, "output_text", None) or ""
-        # The SDK typically returns JSON text in output_text for structured outputs
-        import json
         data = json.loads(raw)
 
-        # validate with pydantic
         parsed = RunnerInput(**data)
 
         # normalize sex to M/F
         sex = parsed.sex.upper().strip()
         if sex == "K":
             sex = "F"
-        data = {"name": parsed.name, "sex": sex, "age": parsed.age, "time_5k": parsed.time_5k}
+
+        out = {"name": parsed.name, "sex": sex, "age": parsed.age, "time_5k": parsed.time_5k}
 
         # final check time format
-        if time_str_to_seconds(data["time_5k"]) is None:
+        if time_str_to_seconds(out["time_5k"]) is None:
             return None, ["czas 5 km w formacie HH:MM:SS"], raw
 
-        return data, [], raw
+        return out, [], raw
 
     except ValidationError as e:
-        # pydantic schema mismatch
         return None, ["imie", "plec", "wiek", "czas 5 km"], str(e)
     except Exception as e:
-        # network / API / JSON errors
+        # fallback if LLM fails
         data, missing = _regex_fallback(text)
         return data, missing, f"LLM_ERROR: {e}"

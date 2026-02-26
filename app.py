@@ -1,8 +1,14 @@
+import time
 import streamlit as st
 
 from llm_extract import extract_runner_input
 from model import load_model, predict_finish_seconds, ensure_model_local
 from ml_utils import seconds_to_hms
+
+from langfuse import Langfuse
+
+langfuse = Langfuse()
+langfuse.auth_check()
 
 st.set_page_config(page_title="Halfmarathon Time Estimator", page_icon="🏃‍♂️", layout="centered")
 
@@ -28,7 +34,10 @@ except Exception as e:
     st.stop()
 
 if meta:
-    st.caption(f"Model: MAE ≈ {meta.get('metrics', {}).get('mae_sec', 'n/a')} s | dane: {', '.join(meta.get('data_keys', []))}")
+    st.caption(
+        f"Model: MAE ≈ {meta.get('metrics', {}).get('mae_sec', 'n/a')} s | "
+        f"dane: {', '.join(meta.get('data_keys', []))}"
+    )
 
 text = st.text_area("Twoja wiadomość", height=120, placeholder="Np. Jestem Marek, M, 38 lat, 5 km 00:26:40")
 
@@ -47,30 +56,95 @@ if run:
         st.warning("Wpisz tekst 🙂")
         st.stop()
 
-    data, missing, raw = extract_runner_input(text)
+    # === Langfuse: 1 trace na kliknięcie ===
+    with langfuse.start_as_current_span(
+        name="halfmarathon_request",
+        input={"text": text},
+        metadata={
+            "app": "halfmarathon-estimator",
+            "model_mae_sec": meta.get("metrics", {}).get("mae_sec") if meta else None,
+            "data_keys": meta.get("data_keys") if meta else None,
+        },
+    ):
+        # --- Extraction (LLM / parser) ---
+        with langfuse.start_as_current_span(name="extract_runner_input"):
+            data, missing, raw = extract_runner_input(text)
+            langfuse.update_current_span(
+                output={
+                    "data": data,
+                    "missing": missing,
+                    "raw_present": bool(raw),
+                }
+            )
 
-    if missing:
-        st.warning("Brakuje danych: " + ", ".join(missing))
-        st.info("Podaj je w tekście, np. `K, 34 lata, 5 km 00:28:10`.")
-        if raw:
-            st.caption("Debug (LLM): " + str(raw)[:300])
-        st.stop()
+        # --- Validation / missing fields scoring ---
+        with langfuse.start_as_current_span(name="validate_input"):
+            is_complete = 1.0 if (not missing) else 0.0
+            langfuse.score_current_trace(
+                name="input_complete",
+                value=is_complete,
+                comment=f"missing={missing}",
+            )
+            langfuse.score_current_trace(
+                name="missing_fields_count",
+                value=float(len(missing)),
+            )
 
-    st.subheader("Zebrane dane")
-    st.json(data)
+            if missing:
+                st.warning("Brakuje danych: " + ", ".join(missing))
+                st.info("Podaj je w tekście, np. `K, 34 lata, 5 km 00:28:10`.")
+                if raw:
+                    st.caption("Debug (LLM): " + str(raw)[:300])
 
-    try:
-        finish_sec = predict_finish_seconds(
-            model,
-            sex=data["sex"],
-            age=int(data["age"]),
-            time_5k=data["time_5k"],
+                langfuse.update_current_trace(
+                    output={"status": "missing_fields", "missing": missing}
+                )
+                langfuse.flush()
+                st.stop()
+
+        st.subheader("Zebrane dane")
+        st.json(data)
+
+        # --- Prediction ---
+        try:
+            t0 = time.time()
+            with langfuse.start_as_current_span(
+                name="predict_halfmarathon",
+                input={
+                    "sex": data["sex"],
+                    "age": int(data["age"]),
+                    "time_5k": data["time_5k"],
+                },
+            ):
+                finish_sec = predict_finish_seconds(
+                    model,
+                    sex=data["sex"],
+                    age=int(data["age"]),
+                    time_5k=data["time_5k"],
+                )
+                latency_ms = (time.time() - t0) * 1000.0
+
+                langfuse.update_current_span(
+                    output={"finish_sec": float(finish_sec), "latency_ms": latency_ms}
+                )
+                langfuse.score_current_span(name="prediction_latency_ms", value=latency_ms)
+
+        except Exception as e:
+            st.error(f"Nie udało się policzyć predykcji: {e}")
+            langfuse.update_current_trace(output={"status": "prediction_error", "error": str(e)})
+            langfuse.flush()
+            st.stop()
+
+        st.success(f"Szacowany czas półmaratonu: **{seconds_to_hms(int(finish_sec))}**")
+        st.caption("To przybliżenie na podstawie historycznych wyników i prostych cech.")
+
+        # finalny output trace (łatwiej potem przeglądać)
+        langfuse.update_current_trace(
+            output={
+                "status": "ok",
+                "input": data,
+                "finish_sec": float(finish_sec),
+                "finish_hms": seconds_to_hms(int(finish_sec)),
+            }
         )
-    except Exception as e:
-        st.error(f"Nie udało się policzyć predykcji: {e}")
-        st.stop()
-
-    st.success(f"Szacowany czas półmaratonu: **{seconds_to_hms(int(finish_sec))}**")
-
-    # trochę kontekstu
-    st.caption("To przybliżenie na podstawie historycznych wyników i prostych cech.")
+        langfuse.flush()
