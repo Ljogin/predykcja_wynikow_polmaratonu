@@ -102,8 +102,8 @@ if run:
                 langfuse.flush()
                 st.stop()
 
-        st.subheader("Zebrane dane")
-        st.json(data)
+        #st.subheader("Zebrane dane")
+        #st.json(data)
 
         # --- Prediction ---
         try:
