@@ -3,7 +3,7 @@ import streamlit as st
 
 from llm_extract import extract_runner_input
 from model import load_model, predict_finish_seconds, ensure_model_local
-from ml_utils import seconds_to_hms
+from ml_utils import seconds_to_hms, time_str_to_seconds
 
 from langfuse import Langfuse
 
@@ -56,13 +56,15 @@ if run:
         st.warning("Wpisz tekst 🙂")
         st.stop()
 
-    # === Langfuse: 1 trace na kliknięcie ===
+    # 1 trace na kliknięcie
     with langfuse.start_as_current_span(
         name="halfmarathon_request",
         input={"text": text},
         metadata={
             "app": "halfmarathon-estimator",
-            "model_mae_sec": meta.get("metrics", {}).get("mae_sec") if meta else None,
+            "model_created_at": meta.get("created_at") if meta else None,
+            "sklearn_version": meta.get("sklearn_version") if meta else None,
+            "numpy_version": meta.get("numpy_version") if meta else None,
             "data_keys": meta.get("data_keys") if meta else None,
         },
     ):
@@ -77,7 +79,7 @@ if run:
                 }
             )
 
-        # --- Validation / missing fields scoring ---
+        # --- Validation + scores ---
         with langfuse.start_as_current_span(name="validate_input"):
             is_complete = 1.0 if (not missing) else 0.0
             langfuse.score_current_trace(
@@ -96,14 +98,30 @@ if run:
                 if raw:
                     st.caption("Debug (LLM): " + str(raw)[:300])
 
-                langfuse.update_current_trace(
-                    output={"status": "missing_fields", "missing": missing}
-                )
+                langfuse.update_current_trace(output={"status": "missing_fields", "missing": missing})
                 langfuse.flush()
                 st.stop()
 
-        #st.subheader("Zebrane dane")
-        #st.json(data)
+            # dodatkowe score’y jakości danych (po zebraniu kompletnego inputu)
+            # 1) format czasu
+            t_ok = 1.0 if time_str_to_seconds(str(data.get("time_5k"))) is not None else 0.0
+            langfuse.score_current_trace(
+                name="time_format_ok",
+                value=t_ok,
+                comment=f"time_5k={data.get('time_5k')}",
+            )
+
+            # 2) płeć znormalizowana do M/F
+            sex = str(data.get("sex", "")).upper().strip()
+            sex_ok = 1.0 if sex in ("M", "F") else 0.0
+            langfuse.score_current_trace(
+                name="sex_normalized_ok",
+                value=sex_ok,
+                comment=f"sex={data.get('sex')}",
+            )
+
+        st.subheader("Zebrane dane")
+        st.json(data)
 
         # --- Prediction ---
         try:
@@ -138,7 +156,7 @@ if run:
         st.success(f"Szacowany czas półmaratonu: **{seconds_to_hms(int(finish_sec))}**")
         st.caption("To przybliżenie na podstawie historycznych wyników i prostych cech.")
 
-        # finalny output trace (łatwiej potem przeglądać)
+        # finalny output trace
         langfuse.update_current_trace(
             output={
                 "status": "ok",
